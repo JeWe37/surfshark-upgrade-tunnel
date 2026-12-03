@@ -17,6 +17,15 @@ performed. Automated tests and successful interoperability do not establish the
 implementation’s security. Human code review, security auditing, fixes and other
 contributions are welcome.
 
+**Compared with WireGuard without a PSK:** a correctly implemented, authenticated
+PQ exchange adds protection through [WireGuard’s optional PSK input](https://www.wireguard.com/protocol/)
+while retaining WireGuard’s existing cryptography. That is this helper’s security
+goal, not a guarantee that running it cannot make your setup less secure. It reads
+WireGuard private keys, processes remote input and runs with network-administration
+privileges; implementation bugs could expose keys or undermine security. Failures
+also intentionally block tunnel traffic. Treat it as an unaudited security tool,
+not a risk-free addition.
+
 Start with an existing WireGuard interface and an already registered Surfshark
 configuration. The helper manages the selected peer’s PSK and keepalive; existing
 networking tools manage routes, DNS, MTU and firewalls.
