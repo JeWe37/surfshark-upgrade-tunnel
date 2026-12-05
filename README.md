@@ -79,12 +79,14 @@ Endpoint = de-fra.prod.surfshark.com:51820
 For ongoing renewal under systemd, replace PostUp with these lifecycle hooks:
 
 ~~~ini
-PostUp = systemd-run --collect --service-type=exec --unit=surfshark-pq-%i /usr/local/bin/surfshark-upgrade-tunnel --wg-interface %i --watch
+PostUp = systemd-run --collect --service-type=exec --property=Restart=always --property=RestartSec=5s --property=StartLimitIntervalSec=0 --unit=surfshark-pq-%i /usr/local/bin/surfshark-upgrade-tunnel --wg-interface %i --watch
 PreDown = systemctl stop surfshark-pq-%i
 ~~~
 
 The service starts asynchronously while the initial gate blocks traffic.
 Check its status for successful upgrade; a failure leaves the peer gated.
+Systemd restarts the helper after five seconds, with no retry limit. An explicit
+`systemctl stop` (including the teardown hook) stops it without restarting.
 
 ## wg-netns
 
@@ -136,10 +138,11 @@ sudo wg-netns down surfshark
 For ongoing renewal, replace the post-up command with:
 
 ~~~text
-systemd-run --collect --service-type=exec --unit=surfshark-pq-ss-vpn /usr/local/bin/surfshark-upgrade-tunnel --netns ss-vpn --wg-interface wg0 --server-name de-fra.prod.surfshark.com --watch
+systemd-run --collect --service-type=exec --property=Restart=always --property=RestartSec=5s --property=StartLimitIntervalSec=0 --unit=surfshark-pq-ss-vpn /usr/local/bin/surfshark-upgrade-tunnel --netns ss-vpn --wg-interface wg0 --server-name de-fra.prod.surfshark.com --watch
 ~~~
 
-Also add this top-level hook so renewal stops before namespace teardown:
+This retries after five seconds whenever the helper exits, with no retry limit.
+Also add this top-level hook so renewal and retries stop before namespace teardown:
 
 ~~~json
 "pre-down": [
