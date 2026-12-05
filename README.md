@@ -150,6 +150,22 @@ Also add this top-level hook so renewal stops before namespace teardown:
 Leave base_netns as null for this example and invoke wg-netns from the host.
 Only processes explicitly started inside ss-vpn use its tunnel.
 
+When launching through `wg-netns@surfshark.service`, check its
+`RestrictAddressFamilies` setting. The current upstream unit excludes `AF_UNIX`,
+which prevents the hooks' `systemd-run` and `systemctl` from contacting systemd.
+Run `sudo systemctl edit wg-netns@surfshark.service` and add:
+
+~~~ini
+[Service]
+RestrictAddressFamilies=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+~~~
+
+Replace `surfshark` with the profile filename without its extension (it need not
+match the namespace name). Run `sudo systemctl daemon-reload`; the override
+applies to subsequent service commands. Keep the remaining hardening settings.
+This changes no routes and does not restart the tunnel.
+
 ## License
 
 Original project material is available under the [MIT License](LICENSE), to the
