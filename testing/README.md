@@ -17,8 +17,9 @@ The Go mock peers perform real Kyber encapsulation, X25519 and ML-DSA signatures
 Negative cases cover bad signatures, modified authenticated bodies, replayed
 responses, wrong identities/roots, classical-only certificates, missing PQ
 authentication, downgrade selections and malformed frames. Other checks cover
-namespace command scoping, bootstrap traffic gating, session removal on cancellation
-and requiring authenticated errors before bootstrap.
+namespace command scoping, rejection of disabled PSKs, gating after cancellation,
+kernel key mismatches, and failure without classical fallback on signed and
+unsigned HTTP errors.
 
 Python checks exercise namespace setup rollback and static evidence handling.
 The audit tests need an OpenSSL version supporting ML-DSA; OpenSSL is an
@@ -76,8 +77,9 @@ host DNS, physical interfaces, forwarding or firewalls.
 
 verify exercises kernel PSK installation, tunnel traffic, reconnection, five-minute
 renewal and shutdown gating. verify-short skips the renewal wait. probe collects
-public certificates/challenges/responses; bootstrap performs a restricted diagnostic
-bootstrap. Reports are written to unique files under /tmp, containing no account
+public certificates/challenges/responses. The separate Python bootstrap diagnostic
+uses classical WireGuard and is outside the helper's PQ-only policy. Skip this
+diagnostic when testing that policy. Reports are written to unique files under /tmp, containing no account
 tokens, private keys or PSKs. A nonzero initial gate is not proof of negotiation.
 down refuses a namespace with running processes.
 
@@ -93,7 +95,7 @@ the server-side PSK without installing a kernel key. Only run it with the peer
 isolated and gated; do not run it alongside an active tunnel or --watch process.
 Always use -count=1 for live tests to disable Go’s result cache.
 
-## Measured results
+## Historical measurements before removal of classical bootstrap
 
 On 2026-12-03, de-fra.prod.surfshark.com (89.117.104.15) completed real
 Kyber768/X25519 exchanges with ML-DSA-87 certificate-chain and nonce-bound response

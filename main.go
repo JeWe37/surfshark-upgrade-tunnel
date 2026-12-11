@@ -40,7 +40,6 @@ var b64 = base64.StdEncoding.Strict()
 var pqs64 = base64.URLEncoding.Strict()
 var be = binary.BigEndian
 var wgNamespace string
-var errPSKMismatch = errors.New("server did not confirm the installed PSK")
 
 // Header: type, SHA256(header with zero checksum || payload), payload length.
 func message(kind byte, payload []byte) []byte {
@@ -152,10 +151,6 @@ type exchange struct {
 	public, macKey []byte
 }
 
-type statusError int
-
-func (s statusError) Error() string { return fmt.Sprintf("authenticated server returned HTTP %d", s) }
-
 func (e *exchange) request(ctx context.Context, path string, body []byte) ([]byte, error) {
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
@@ -190,7 +185,9 @@ func (e *exchange) request(ctx context.Context, path string, body []byte) ([]byt
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, statusError(response.StatusCode)
+		// The response signature does not cover the HTTP status. No status
+		// authorizes any change to the WireGuard security policy.
+		return nil, fmt.Errorf("PQ request failed with HTTP %d", response.StatusCode)
 	}
 	return b, nil
 }
@@ -264,7 +261,7 @@ func (e *exchange) check(ctx context.Context, psk []byte) error {
 		return errors.New("invalid PSK confirmation response")
 	}
 	if b[0] == 0 {
-		return errPSKMismatch
+		return errors.New("server did not confirm the negotiated PSK")
 	}
 	return nil
 }
@@ -287,8 +284,13 @@ func wg(args ...string) ([]byte, error) {
 	return bytes.TrimSpace(b), nil
 }
 
-func install(iface, peer string, psk []byte) error {
-	cmd := wgCommand("set", iface, "peer", peer, "preshared-key", "/dev/stdin", "persistent-keepalive", "25")
+// WireGuard treats an all-zero PSK as a request to disable the PSK.
+func setPSK(iface, peer string, psk []byte, options ...string) error {
+	if len(psk) != 32 || hmac.Equal(psk, make([]byte, 32)) {
+		return errors.New("refusing empty or invalid WireGuard PSK")
+	}
+	args := []string{"set", iface, "peer", peer, "preshared-key", "/dev/stdin"}
+	cmd := wgCommand(append(args, options...)...)
 	cmd.Stdin = strings.NewReader(b64.EncodeToString(psk) + "\n")
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -297,57 +299,35 @@ func install(iface, peer string, psk []byte) error {
 	return nil
 }
 
+// Server confirmation alone cannot detect an externally changed kernel key.
+func checkInstalled(iface, peer string, psk []byte) error {
+	keys, err := wg("show", iface, "preshared-keys")
+	if err != nil {
+		return err
+	}
+	defer clear(keys)
+	want := b64.AppendEncode(nil, psk)
+	defer clear(want)
+	for line := range bytes.SplitSeq(keys, []byte("\n")) {
+		fields := bytes.Fields(line)
+		if len(fields) == 2 && string(fields[0]) == peer && hmac.Equal(fields[1], want) {
+			return nil
+		}
+	}
+	return errors.New("WireGuard peer missing or installed PSK changed")
+}
+
 // Recreate the peer to discard transport sessions established with an older PSK.
 // A PSK update alone does not immediately invalidate those sessions.
 func gatePeer(iface string, peer []string, gate []byte) error {
 	if _, err := wg("set", iface, "peer", peer[0], "remove"); err != nil {
 		return err
 	}
-	cmd := wgCommand("set", iface, "peer", peer[0], "endpoint", peer[2],
-		"allowed-ips", peer[3], "persistent-keepalive", peer[7], "preshared-key", "/dev/stdin")
-	cmd.Stdin = strings.NewReader(b64.EncodeToString(gate) + "\n")
-	cmd.Stderr = os.Stderr
-	return cmd.Run() // A failed restoration leaves the peer absent: fail closed.
+	return setPSK(iface, peer[0], gate, "endpoint", peer[2],
+		"allowed-ips", peer[3], "persistent-keepalive", "off")
 }
 
-// Some servers create the registered peer lazily on a WireGuard handshake.
-// Empty AllowedIPs block ALL inner IP traffic in both directions. Only empty
-// WireGuard keepalives bootstrap that peer; discard the classical session next.
-func bootstrapPeer(ctx context.Context, iface string, peer []string, gate []byte) (err error) {
-	defer func() { err = errors.Join(err, gatePeer(iface, peer, gate)) }()
-	// Remove first: clearing AllowedIPs alone would retain already queued IP
-	// packets, which must never be sent by the temporary classical session.
-	if _, err = wg("set", iface, "peer", peer[0], "remove"); err != nil {
-		return err
-	}
-	if _, err = wg("set", iface, "peer", peer[0], "endpoint", peer[2], "allowed-ips", "", "preshared-key", "/dev/null", "persistent-keepalive", "1"); err != nil {
-		return err
-	}
-	deadline := time.NewTimer(10 * time.Second)
-	defer deadline.Stop()
-	for {
-		var b []byte
-		b, err = wg("show", iface, "latest-handshakes")
-		if err != nil {
-			return err
-		}
-		for line := range strings.SplitSeq(string(b), "\n") {
-			p := strings.Fields(line)
-			if len(p) == 2 && p[0] == peer[0] && p[1] != "0" {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return errors.New("registered peer bootstrap timed out; no inner IP traffic was permitted")
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-}
-
-func run() (err error) {
+func run() error {
 	iface := flag.String("wg-interface", "", "existing kernel WireGuard interface")
 	flag.StringVar(&wgNamespace, "netns", "", "namespace containing WireGuard; control HTTPS stays in the current namespace")
 	host := flag.String("server-name", "", "Surfshark server hostname (or read Endpoint from /etc/wireguard/INTERFACE.conf)")
@@ -392,6 +372,9 @@ func run() (err error) {
 	}
 	if peer == nil {
 		return errors.New("no WireGuard peer")
+	}
+	if peer[3] == "(none)" {
+		return errors.New("peer has no AllowedIPs, restore the gated configuration before upgrading")
 	}
 	decode := func(s string) ([]byte, error) {
 		b, er := b64.DecodeString(s)
@@ -461,66 +444,92 @@ func run() (err error) {
 		return err
 	}
 	e := &exchange{client: &http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect forbidden") }}, address: net.JoinHostPort(ip, "27000"), host: *host, root: root, public: private.PublicKey().Bytes(), macKey: macKey}
-	gate := make([]byte, 32)
-	if _, err = rand.Read(gate); err != nil {
-		return err
-	}
-	if err = gatePeer(*iface, peer, gate); err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			if gateErr := gatePeer(*iface, peer, gate); gateErr != nil {
-				err = errors.Join(err, gateErr)
-			}
-		}
-		clear(gate)
-	}()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	var interval time.Duration
+	if *watch {
+		interval = 20 * time.Second
+	}
+	return e.managePeer(ctx, *iface, peer, interval)
+}
+
+func (e *exchange) managePeer(ctx context.Context, iface string, peer []string, interval time.Duration) error {
+	gate := make([]byte, 32)
+	defer clear(gate)
+	if _, err := rand.Read(gate); err != nil {
+		return err
+	}
+	if err := gatePeer(iface, peer, gate); err != nil {
+		return err
+	}
+
+	for {
+		err := e.session(ctx, iface, peer[0], interval)
+		if err == nil {
+			return nil // Successful one-shot installation.
+		}
+		if gateErr := gatePeer(iface, peer, gate); gateErr != nil {
+			return errors.Join(err, fmt.Errorf("cannot block WireGuard peer: %w", gateErr))
+		}
+		if interval == 0 || ctx.Err() != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "WireGuard peer blocked, retrying PQ setup in %s: %v\n", interval, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// Any failure ends this session. Only managePeer may retry, after re-gating.
+func (e *exchange) session(ctx context.Context, iface, peer string, interval time.Duration) error {
 	var psk []byte
 	defer func() { clear(psk) }()
-	last := time.Time{}
+	var last time.Time
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if time.Since(last) >= 5*time.Minute {
 			clear(psk)
+			var err error
 			psk, err = e.handshake(ctx)
-			if errors.Is(err, statusError(500)) {
-				// Only an authenticated server error can trigger bootstrap.
-				if err = bootstrapPeer(ctx, *iface, peer, gate); err != nil {
-					return err
-				}
-				psk, err = e.handshake(ctx)
-			}
 			if err != nil {
 				return err
 			}
-			if err = e.check(ctx, psk); err != nil {
+			if err := e.check(ctx, psk); err != nil {
 				return err
 			}
-			if err = install(*iface, peer[0], psk); err != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := setPSK(iface, peer, psk, "persistent-keepalive", "25"); err != nil {
 				return err
 			}
 			last = time.Now()
 		}
-		if err = e.check(ctx, psk); err != nil {
-			if errors.Is(err, errPSKMismatch) || errors.Is(err, statusError(500)) {
-				if err = gatePeer(*iface, peer, gate); err != nil {
-					return err
-				}
-				last = time.Time{} // Authenticated peer loss: renegotiate, never fall back.
-				continue
-			}
+		if err := e.check(ctx, psk); err != nil {
+			return err
+		}
+		if err := checkInstalled(iface, peer, psk); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		fmt.Fprintln(os.Stderr, "Kyber768 + ML-DSA-87 upgrade confirmed")
-		if !*watch {
+		if interval == 0 {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(20 * time.Second):
+		case <-time.After(interval):
+		}
+		if err := checkInstalled(iface, peer, psk); err != nil {
+			return err
 		}
 	}
 }

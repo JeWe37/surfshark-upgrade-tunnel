@@ -16,7 +16,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -66,6 +65,7 @@ func testPeer(t *testing.T, mode string) *exchange {
 	clientWG, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	serverWG, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	macKey, _ := serverWG.ECDH(clientWG.PublicKey())
+	var checks int
 	var expectedPSK, previousBody []byte
 	var previousHeaders http.Header
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +151,11 @@ func testPeer(t *testing.T, mode string) *exchange {
 				t.Error("client and server derived different PSKs")
 				return
 			}
+			checks++
 			response = message(6, []byte{1})
+			if mode == "mismatch" || mode == "post-install-mismatch" && checks == 2 {
+				response = message(6, []byte{0})
+			}
 		default:
 			t.Error("unexpected protocol path")
 			return
@@ -245,16 +249,6 @@ func TestRejectReplay(t *testing.T) {
 	}
 	if _, err := e.handshake(context.Background()); err == nil {
 		t.Fatal("accepted replay with a fresh challenge")
-	}
-}
-
-func TestBootstrapRequiresAuthenticatedServerError(t *testing.T) {
-	for _, mode := range []string{"signed-server-error", "unsigned-server-error"} {
-		e := testPeer(t, mode)
-		_, err := e.handshake(context.Background())
-		if errors.Is(err, statusError(500)) != (mode == "signed-server-error") {
-			t.Fatalf("incorrect bootstrap eligibility for %s: %v", mode, err)
-		}
 	}
 }
 
@@ -366,41 +360,132 @@ func TestNamespaceCommand(t *testing.T) {
 	}
 }
 
-func TestBootstrapBlocksInnerTrafficAndClearsSession(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "success", true: "cancellation"}[canceled], func(t *testing.T) {
-			dir := t.TempDir()
-			trace := filepath.Join(dir, "trace")
-			script := "#!/bin/sh\nprintf '[command]\\n' >>\"$WG_TRACE\"\nprintf '%s\\n' \"$@\" >>\"$WG_TRACE\"\nif [ \"$1\" = show ]; then printf 'test-peer\\t%s\\n' \"$WG_HANDSHAKE\"; else cat >/dev/null; fi\n"
-			if err := os.WriteFile(filepath.Join(dir, "wg"), []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-			t.Setenv("WG_TRACE", trace)
-			t.Setenv("WG_HANDSHAKE", map[bool]string{false: "1", true: "0"}[canceled])
-			previous := wgNamespace
-			wgNamespace = ""
-			defer func() { wgNamespace = previous }()
+// The mock records state transitions, never key material in the trace.
+func mockWireGuard(t *testing.T) func() string {
+	t.Helper()
+	dir := t.TempDir()
+	const script = `#!/bin/sh
+set -eu
+case "$*" in
+  "set test0 peer test-peer remove")
+    echo remove >> "$WG_TRACE"
+    ;;
+  "set test0 peer test-peer preshared-key /dev/stdin endpoint 192.0.2.1:51820 allowed-ips 0.0.0.0/0 persistent-keepalive off")
+    read -r key
+    echo "$key" > "$WG_GATE"
+    echo gate >> "$WG_TRACE"
+    ;;
+  "set test0 peer test-peer preshared-key /dev/stdin persistent-keepalive 25")
+    read -r key
+    test "$key" != "$(cat "$WG_GATE")"
+    echo "$key" > "$WG_INSTALLED"
+    echo install >> "$WG_TRACE"
+    ;;
+  "show test0 preshared-keys")
+    echo inspect >> "$WG_TRACE"
+    if [ "$WG_MODE" = changed ]; then
+        printf 'test-peer\t(none)\n'
+    else
+        printf 'test-peer\t%s\n' "$(cat "$WG_INSTALLED")"
+    fi
+    ;;
+  *)
+    echo unexpected >> "$WG_TRACE"
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "wg"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("WG_TRACE", filepath.Join(dir, "trace"))
+	t.Setenv("WG_GATE", filepath.Join(dir, "gate"))
+	t.Setenv("WG_INSTALLED", filepath.Join(dir, "installed"))
+	t.Setenv("WG_MODE", "")
+	previous := wgNamespace
+	wgNamespace = ""
+	t.Cleanup(func() { wgNamespace = previous })
+	return func() string {
+		data, err := os.ReadFile(filepath.Join(dir, "trace"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(strings.Fields(string(data)), " ")
+	}
+}
+
+func TestPQOnlyLifecycle(t *testing.T) {
+	const blocked = "remove gate"
+	for _, tc := range []struct{ mode, want string }{
+		{"success", blocked + " install inspect"},
+		{"signed-server-error", blocked + " " + blocked},
+		{"unsigned-server-error", blocked + " " + blocked},
+		{"bad-signature", blocked + " " + blocked},
+		{"mismatch", blocked + " " + blocked},
+		{"post-install-mismatch", blocked + " install " + blocked},
+		{"changed", blocked + " install inspect " + blocked},
+		{"canceled", blocked + " " + blocked},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			trace := mockWireGuard(t)
+			t.Setenv("WG_MODE", tc.mode)
+			e := testPeer(t, tc.mode)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if canceled {
+			if tc.mode == "canceled" {
 				cancel()
 			}
-			peer := []string{"test-peer", "unused", "192.0.2.1:51820", "0.0.0.0/0", "0", "0", "0", "off"}
-			err := bootstrapPeer(ctx, "test0", peer, bytes.Repeat([]byte{1}, 32))
-			if (err != nil) != canceled {
-				t.Fatalf("unexpected bootstrap result: %v", err)
+			peer := []string{"test-peer", "unused", "192.0.2.1:51820", "0.0.0.0/0", "0", "0", "0", "25"}
+			err := e.managePeer(ctx, "test0", peer, 0)
+			if (err == nil) != (tc.mode == "success") {
+				t.Fatalf("unexpected result: %v", err)
 			}
-			data, err := os.ReadFile(trace)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantStart := "[command]\nset\ntest0\npeer\ntest-peer\nremove\n[command]\nset\ntest0\npeer\ntest-peer\nendpoint\n192.0.2.1:51820\nallowed-ips\n\npreshared-key\n/dev/null\npersistent-keepalive\n1\n"
-			wantEnd := "[command]\nset\ntest0\npeer\ntest-peer\nremove\n[command]\nset\ntest0\npeer\ntest-peer\nendpoint\n192.0.2.1:51820\nallowed-ips\n0.0.0.0/0\npersistent-keepalive\noff\npreshared-key\n/dev/stdin\n"
-			if !strings.HasPrefix(string(data), wantStart) || !strings.HasSuffix(string(data), wantEnd) {
-				t.Fatal("bootstrap did not block inner IPs and remove/recreate the gated peer")
+			if got := trace(); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWatchRetriesOnlyAfterGating(t *testing.T) {
+	trace := mockWireGuard(t)
+	e := testPeer(t, "post-install-mismatch")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	transport := e.client.Transport
+	attempts := 0
+	e.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/handshake" {
+			attempts++
+			if attempts == 2 {
+				if got := trace(); got != "remove gate install remove gate" {
+					t.Fatalf("unexpected state before retry: %s", got)
+				}
+			}
+		} else if attempts == 2 && strings.HasSuffix(trace(), "inspect inspect") {
+			// The second session is active. Cancel during a periodic check.
+			cancel()
+			return nil, ctx.Err()
+		}
+		return transport.RoundTrip(r)
+	})
+	peer := []string{"test-peer", "unused", "192.0.2.1:51820", "0.0.0.0/0"}
+	err := e.managePeer(ctx, "test0", peer, 10*time.Millisecond)
+	if err == nil || ctx.Err() != context.Canceled || attempts != 2 {
+		t.Fatalf("unexpected watch result after %d attempts: %v", attempts, err)
+	}
+	if got := trace(); got != "remove gate install remove gate install inspect inspect remove gate" {
+		t.Fatalf("unexpected watch transitions: %s", got)
+	}
+}
+
+func TestRefuseDisabledPSK(t *testing.T) {
+	mockWireGuard(t)
+	for _, key := range [][]byte{nil, make([]byte, 31), make([]byte, 32)} {
+		if err := setPSK("test0", "test-peer", key); err == nil || !strings.Contains(err.Error(), "invalid WireGuard PSK") {
+			t.Fatalf("expected rejected PSK, got %v", err)
+		}
 	}
 }
 

@@ -51,11 +51,27 @@ A hostname Endpoint in /etc/wireguard/wg0.conf supplies --server-name when omitt
 IP-only endpoints require the hostname explicitly. Network administration
 privileges are needed for wg and socket marking with normal wg-quick routing.
 
+**PQ is mandatory.** Start with an unshared random PSK in the WireGuard
+configuration, as shown below. This blocks tunnel traffic even before the helper
+starts or if it cannot read the configuration. The helper never clears the PSK.
+Servers that require an initial classical WireGuard session may stay unreachable.
+
 The default invocation upgrades once and leaves the negotiated PSK installed.
---watch stays in the foreground, checks every 20 seconds, renews every five minutes,
-and renegotiates after authenticated peer loss. It enables a 25-second WireGuard
-keepalive. Errors and SIGINT/SIGTERM block the peer with an unshared random PSK and
-clear old transport sessions.
+Use `--watch` for continuing checks. It checks the kernel key and server
+confirmation every 20 seconds and renews every five minutes. Once confirmed,
+the peer uses a 25-second keepalive.
+
+If negotiation or verification fails, the helper removes old sessions, installs
+an unshared random PSK and disables keepalives. One-shot mode exits with an
+error. Watch mode retries PQ setup after 20 seconds while the peer stays blocked.
+SIGINT and SIGTERM also block the peer. Keep a single manager for this peer.
+If the helper loses privileges or WireGuard commands fail, inspect the interface
+before relying on the block.
+
+The block covers traffic through this peer. Control HTTPS and WireGuard handshake
+attempts can still use the underlying network. Other routes, including native
+IPv6 with the IPv4-only example below, remain available. For applications that
+must have no other route, use a dedicated namespace as in the wg-netns example.
 
 ## wg-quick
 
@@ -67,7 +83,7 @@ before PostUp runs. Use a single Surfshark peer for this setup.
 [Interface]
 PrivateKey = <already registered client private key>
 Address = 10.14.0.2/32
-PostUp = /usr/local/bin/surfshark-upgrade-tunnel --wg-interface %i
+PostUp = /usr/local/bin/surfshark-upgrade-tunnel --wg-interface %i || echo "PQ upgrade failed for %i. Check the peer before use." >&2
 
 [Peer]
 PublicKey = <server public key>
@@ -76,16 +92,21 @@ AllowedIPs = 0.0.0.0/0
 Endpoint = de-fra.prod.surfshark.com:51820
 ~~~
 
+Linux wg-quick removes the interface if PostUp exits with an error. The warning
+above keeps the interface and its routes in place on failure. As a result,
+`wg-quick up` can succeed with a blocked peer. Check for the helper's upgrade
+confirmation before relying on connectivity.
+
 For ongoing renewal under systemd, replace PostUp with these lifecycle hooks:
 
 ~~~ini
-PostUp = systemd-run --collect --service-type=exec --property=Restart=always --property=RestartSec=5s --property=StartLimitIntervalSec=0 --unit=surfshark-pq-%i /usr/local/bin/surfshark-upgrade-tunnel --wg-interface %i --watch
+PostUp = systemd-run --collect --service-type=exec --property=Restart=always --property=RestartSec=5s --property=StartLimitIntervalSec=0 --unit=surfshark-pq-%i /usr/local/bin/surfshark-upgrade-tunnel --wg-interface %i --watch || echo "Could not start PQ watcher for %i. Check the peer before use." >&2
 PreDown = systemctl stop surfshark-pq-%i
 ~~~
 
 The service starts asynchronously while the initial gate blocks traffic.
 Check its status for successful upgrade; a failure leaves the peer gated.
-Systemd restarts the helper after five seconds, with no retry limit. An explicit
+If the process exits, systemd restarts it after five seconds with no retry limit. An explicit
 `systemctl stop` (including the teardown hook) stops it without restarting.
 
 ## wg-netns

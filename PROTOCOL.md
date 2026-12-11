@@ -51,8 +51,8 @@ list, following its classical certificates. The helper:
 2. Matches the leaf’s common name to the requested hostname or its single-label wildcard.
 3. Verifies an exclusively ML-DSA-87 chain against the embedded root, including
    standard X.509 CA and validity constraints.
-4. Verifies the response hash and ML-DSA signature before accepting key material
-   or interpreting an HTTP error as an authenticated server error.
+4. Verifies the response hash and ML-DSA signature before accepting key material.
+   HTTP status is unsigned. Every non-200 response fails the operation.
 
 Classical TLS certificate verification supplies no authentication decision.
 Redirects, missing PQ authentication and verification failures are rejected.
@@ -130,33 +130,29 @@ The helper adds no invented transcript binding. Fixed algorithm selection,
 expected message types and fresh challenges reject the tested downgrade/replay
 cases; interoperability alone is not a complete protocol security proof.
 
-## Kernel installation, bootstrap and lifecycle
+## Kernel installation and lifecycle
 
-The helper uses wg show to inspect the existing interface privately and wg set
-with the PSK passed through stdin. No key files are written. Initial gating removes
-and recreates the selected peer to clear existing transport sessions, installing
-an unshared random PSK while retaining its endpoint, AllowedIPs and keepalive.
+Start the interface with a separate unshared random PSK. The helper uses wg show
+to inspect the existing interface privately and wg set with the PSK passed through
+stdin. No key files are written. Initial gating removes and recreates the selected
+peer to clear existing transport sessions. It preserves the endpoint and AllowedIPs,
+installs an unshared random PSK and turns off persistent keepalives. Empty or
+all-zero PSKs are rejected.
 
-Some observed servers require a WireGuard handshake before the control exchange
-succeeds. Only a PQ-authenticated HTTP 500 can trigger the bounded bootstrap:
+There is no classical bootstrap. Some servers require a WireGuard handshake before
+the control exchange succeeds. Such servers may remain unreachable. No HTTP status,
+including 500, permits a session without the PQ exchange. Control HTTPS stays on
+the existing underlay. Only wg subprocesses enter the namespace named by --netns.
 
-1. Remove the gated peer, discarding queued IP packets and transport sessions.
-2. Recreate it with empty AllowedIPs, no PSK and a one-second keepalive.
-3. Wait at most ten seconds for a WireGuard handshake.
-4. Remove the classical peer/session and restore the random gate before retrying
-   the authenticated PQ exchange.
-
-Empty AllowedIPs block all inner IP traffic in both directions. The temporary
-session carries only WireGuard handshakes and empty keepalives. No inner
-negotiation route or firewall exception is needed. Control HTTPS stays on the
-existing underlay; --netns moves only wg subprocesses into the target namespace.
-
-After successful exchange and confirmation, the helper installs the PSK and the
-official Linux client’s 25-second keepalive. In --watch mode, it checks every
-20 seconds, renews every five minutes, and renegotiates after authenticated peer
-loss. Authentication failures and SIGINT/SIGTERM leave the peer gated, with old
-sessions removed. The five-minute policy matches the recovered official watchdog;
-the server’s maximum enforced PSK lifetime has not been established.
+After signed confirmation the helper installs the negotiated PSK and a 25-second
+keepalive. It checks server confirmation again and compares the kernel PSK with
+the negotiated value before reporting success. Watch mode checks every 20 seconds
+and renews every five minutes. A failed exchange, confirmation, or kernel key check
+causes the helper to remove existing sessions and restore the gate before it
+retries. Watch retries wait 20 seconds. One-shot failures exit with an error.
+SIGINT and SIGTERM also restore the gate. If gating itself fails the helper exits
+with an error. An interrupted replacement may require reloading the initial gated
+configuration. The server's maximum enforced PSK lifetime has not been established.
 
 Ephemeral key pairs are regenerated on every exchange. Shared-secret buffers are
 cleared where available, but Go/CIRCL key objects and temporary strings remain
