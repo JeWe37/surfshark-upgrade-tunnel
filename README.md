@@ -54,17 +54,23 @@ privileges are needed for wg and socket marking with normal wg-quick routing.
 **PQ is mandatory.** Start with an unshared random PSK in the WireGuard
 configuration, as shown below. This blocks tunnel traffic even before the helper
 starts or if it cannot read the configuration. The helper never clears the PSK.
-Servers that require an initial classical WireGuard session may stay unreachable.
+To start even on an idle interface, the helper enables a 25-second keepalive
+with the random PSK in place. It waits 300 ms for the server to process the
+[WireGuard initiation](testing/README.md#frankfurt-cold-start-tests) before
+starting the PQ exchange.
 
 The default invocation upgrades once and leaves the negotiated PSK installed.
+The confirmation message means the server confirmed the PSK and the kernel has
+installed it. Allow a few more seconds for WireGuard to complete its handshake.
 Use `--watch` for continuing checks. It checks the kernel key and server
-confirmation every 20 seconds and renews every five minutes. Once confirmed,
-the peer uses a 25-second keepalive.
+confirmation every 20 seconds and renews every five minutes.
 
 If negotiation or verification fails, the helper removes old sessions, installs
-an unshared random PSK and disables keepalives. One-shot mode exits with an
-error. Watch mode retries PQ setup after 20 seconds while the peer stays blocked.
-SIGINT and SIGTERM also block the peer. Keep a single manager for this peer.
+an unshared random PSK and leaves keepalive enabled. One-shot mode exits with
+an error. Watch mode retries PQ setup after 20 seconds while the peer stays
+blocked. SIGINT and SIGTERM also block the peer and leave keepalive enabled.
+WireGuard can continue attempting handshakes after the helper exits.
+Keep a single manager for this peer.
 If the helper loses privileges or WireGuard commands fail, inspect the interface
 before relying on the block.
 

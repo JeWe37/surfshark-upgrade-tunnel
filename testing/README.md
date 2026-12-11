@@ -18,8 +18,8 @@ Negative cases cover bad signatures, modified authenticated bodies, replayed
 responses, wrong identities/roots, classical-only certificates, missing PQ
 authentication, downgrade selections and malformed frames. Other checks cover
 namespace command scoping, rejection of disabled PSKs, gating after cancellation,
-kernel key mismatches, and failure without classical fallback on signed and
-unsigned HTTP errors.
+kernel key mismatches, the gated keepalive and startup delay, and failure
+without classical fallback on signed and unsigned HTTP errors.
 
 Python checks exercise namespace setup rollback and static evidence handling.
 The audit tests need an OpenSSL version supporting ML-DSA; OpenSSL is an
@@ -94,6 +94,55 @@ The live exchange reads the saved registered key through nmcli in memory and cha
 the server-side PSK without installing a kernel key. Only run it with the peer
 isolated and gated; do not run it alongside an active tunnel or --watch process.
 Always use -count=1 for live tests to disable Go’s result cache.
+
+## Frankfurt cold-start tests
+
+On 2026-12-12, a temporary harness used the v0.2.0 exchange code (commit
+`5a5f419`) and one newly registered WireGuard identity. Both addresses resolved
+from `de-fra.prod.surfshark.com`. The identity had never sent a WireGuard packet
+before the first trial. The second trial reused that identity on a different IP.
+
+| Endpoint | Initial HTTPS-only attempts | After one gated initiation | Later HTTPS-only exchange |
+| --- | --- | --- | --- |
+| 89.117.104.37 | 4 × HTTP 500 | PQ succeeded in 0.19 s | Succeeded |
+| 91.239.157.184 | 2 × HTTP 500 | PQ succeeded in 0.23 s | Succeeded |
+
+The first three attempts on the first IP were 20 seconds apart, followed by a
+final retry just before the gated trial. The second IP had one 20-second retry.
+The error bodies passed ML-DSA verification. The HTTP status itself is unsigned.
+
+For each IP an isolated wireguard-go peer with empty AllowedIPs and a random
+unshared PSK sent one initiation to UDP 51820. It received one response,
+completed no handshake and sent zero transport packets. That peer was closed.
+The next HTTPS exchange on TCP 27000 passed ML-DSA verification and both PSK
+checks. Times above cover that exchange only. A fresh userspace peer completed
+a WireGuard handshake with the negotiated PSK. No application traffic was sent.
+
+The results support trying a gated initiation on cold start. A completed
+classical session was unnecessary. The same key was used on both IPs and
+the order was fixed, so the trials cannot isolate timing or prove a universal
+server requirement. This tested the exchange and userspace WireGuard separately
+from the Linux helper's interface management.
+
+### v0.2.1 Linux verification
+
+On 2026-12-12 the candidate binary ran with kernel WireGuard and the system
+`wg` command in disposable network namespaces. A temporary relay forwarded
+WireGuard datagrams and control TLS to two other Frankfurt addresses. The
+namespaces had no default route and the test sent no application traffic.
+Both runs reused the registered test identity.
+
+| Endpoint | Mode | Initiation to control TCP | PQ confirmation from start | Kernel handshake from start |
+| --- | --- | --- | --- | --- |
+| 185.104.184.229 | One-shot | 0.301 s | 0.686 s | 5.513 s |
+| 146.70.36.123 | Watch | 0.301 s | 0.613 s | 5.422 s |
+
+Both servers replied to the gated initiation. Neither handshake completed
+until the helper installed the negotiated key and WireGuard retried. The
+only outbound transport packet in each run was an empty keepalive. After
+SIGTERM on the watcher and in a separate simulated control connection failure,
+the kernel had the unshared PSK, no completed handshake and a 25-second
+keepalive. These checks cover startup and shutdown, not long-term renewal.
 
 ## Historical measurements before removal of classical bootstrap
 

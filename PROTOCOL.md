@@ -136,13 +136,21 @@ Start the interface with a separate unshared random PSK. The helper uses wg show
 to inspect the existing interface privately and wg set with the PSK passed through
 stdin. No key files are written. Initial gating removes and recreates the selected
 peer to clear existing transport sessions. It preserves the endpoint and AllowedIPs,
-installs an unshared random PSK and turns off persistent keepalives. Empty or
-all-zero PSKs are rejected.
+installs an unshared random PSK and sets persistent keepalive to 25 seconds.
+On an active Linux interface this triggers an immediate WireGuard initiation.
+The helper waits 300 ms before its first PQ request. This delay gives the server
+time to process the initiation without requiring a successful handshake.
+Empty or all-zero PSKs are rejected.
 
-There is no classical bootstrap. Some servers require a WireGuard handshake before
-the control exchange succeeds. Such servers may remain unreachable. No HTTP status,
-including 500, permits a session without the PQ exchange. Control HTTPS stays on
-the existing underlay. Only wg subprocesses enter the namespace named by --netns.
+There is no classical bootstrap. In [two Frankfurt trials](testing/README.md#frankfurt-cold-start-tests),
+PQ setup returned HTTP 500 until a WireGuard initiation was sent with an unshared
+PSK. The server replied and the client did not complete that handshake. PQ setup
+then succeeded on both addresses. The trials establish that a completed classical
+session was unnecessary in those cases. The server-side trigger remains unknown.
+
+No HTTP status, including 500, permits a session without the PQ exchange. Control
+HTTPS stays on the existing underlay. Only wg subprocesses enter the namespace
+named by --netns.
 
 After signed confirmation the helper installs the negotiated PSK and a 25-second
 keepalive. It checks server confirmation again and compares the kernel PSK with
@@ -150,7 +158,8 @@ the negotiated value before reporting success. Watch mode checks every 20 second
 and renews every five minutes. A failed exchange, confirmation, or kernel key check
 causes the helper to remove existing sessions and restore the gate before it
 retries. Watch retries wait 20 seconds. One-shot failures exit with an error.
-SIGINT and SIGTERM also restore the gate. If gating itself fails the helper exits
+SIGINT and SIGTERM also restore the gate. Keepalive remains enabled while gated,
+including after the helper exits. If gating itself fails the helper exits
 with an error. An interrupted replacement may require reloading the initial gated
 configuration. The server's maximum enforced PSK lifetime has not been established.
 

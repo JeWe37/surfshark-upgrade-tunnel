@@ -324,7 +324,7 @@ func gatePeer(iface string, peer []string, gate []byte) error {
 		return err
 	}
 	return setPSK(iface, peer[0], gate, "endpoint", peer[2],
-		"allowed-ips", peer[3], "persistent-keepalive", "off")
+		"allowed-ips", peer[3], "persistent-keepalive", "25")
 }
 
 func run() error {
@@ -461,6 +461,13 @@ func (e *exchange) managePeer(ctx context.Context, iface string, peer []string, 
 	}
 	if err := gatePeer(iface, peer, gate); err != nil {
 		return err
+	}
+	// Give the server time to process the keepalive-triggered initiation.
+	// The unshared PSK prevents that handshake from establishing a session.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(300 * time.Millisecond):
 	}
 
 	for {

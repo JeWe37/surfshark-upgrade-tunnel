@@ -370,7 +370,7 @@ case "$*" in
   "set test0 peer test-peer remove")
     echo remove >> "$WG_TRACE"
     ;;
-  "set test0 peer test-peer preshared-key /dev/stdin endpoint 192.0.2.1:51820 allowed-ips 0.0.0.0/0 persistent-keepalive off")
+  "set test0 peer test-peer preshared-key /dev/stdin endpoint 192.0.2.1:51820 allowed-ips 0.0.0.0/0 persistent-keepalive 25")
     read -r key
     echo "$key" > "$WG_GATE"
     echo gate >> "$WG_TRACE"
@@ -425,12 +425,23 @@ func TestPQOnlyLifecycle(t *testing.T) {
 		{"mismatch", blocked + " " + blocked},
 		{"post-install-mismatch", blocked + " install " + blocked},
 		{"changed", blocked + " install inspect " + blocked},
-		{"canceled", blocked + " " + blocked},
+		{"canceled", blocked},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			trace := mockWireGuard(t)
 			t.Setenv("WG_MODE", tc.mode)
 			e := testPeer(t, tc.mode)
+			transport := e.client.Transport
+			begin := time.Now()
+			e.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if tc.mode == "canceled" {
+					t.Fatal("sent a request after cancellation")
+				}
+				if r.URL.Path == "/handshake" && (trace() != blocked || time.Since(begin) < 300*time.Millisecond) {
+					t.Fatal("PQ exchange started before the gated initiation and delay")
+				}
+				return transport.RoundTrip(r)
+			})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if tc.mode == "canceled" {
